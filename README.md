@@ -1,6 +1,6 @@
 # webcam-01 — Webcam Overlay
 
-**Version 1.9.1**
+**Version 1.9.2**
 
 A drop-in for [unicorn-viz](https://github.com/iDoMeteor/unicorn-viz).
 
@@ -280,6 +280,7 @@ help overlay. `Alt+[` / `Alt+]` also resize the PiP as an alias for
 
 ## Changelog
 
+- **1.9.2** — A non-numeric `pip_scale`, `brightness` or `contrast` in the saved state keeps the configured value and logs a warning instead of failing the webcam load.
 - **1.9.1** — Camera work moved off the render thread. The flips and brightness/contrast now run on the capture thread (the default horizontal flip used to undo the capture mirror on the render thread, and any brightness or contrast other than 1.0 added a float pass): a new 720p frame cost the render thread 7-15 ms at defaults and 23-40 ms at brightness 1.2 here, now 2-6 ms in every setting (the upload); the picture is byte-identical. Camera discovery (start, first show, REDISC) probes the devices on a background thread instead of freezing the show, and no longer opens the camera on air or cameras disabled in the list. The MIDI "toggle webcam" action now releases the camera when it turns the overlay off (it kept capturing with the LED on) and restarts it when turned back on. REDISC reports "scanning" while the probe runs.
 - **1.9.0** — *Border thickness* row on the config editor (0-32 px, live); it names `webcam.border_thickness`, so a value set in config.toml moves into the menu.
 - **1.8.0** — **Camera pads with names.** With two or more enabled cameras the Control Room panel shows one pad per camera (none for a single camera); a pad switches straight to that camera, and double-clicking it renames it. Unnamed cameras show their model name (read from sysfs, never by opening the device), else their device path. Names are saved per camera identity like the other settings, and appear in the panel's Active row and in camera-switch messages. Picking a camera while the PiP is deliberately hidden now just selects it for the next show instead of opening it (camera privacy), and picking the camera already on air no longer blinks it. Needs core 1.0.0-beta.157.

@@ -1,21 +1,10 @@
 """webcam-01 — WebcamSystem subsystem drop-in.
 
 Always-on camera overlay rendered above every main effect, below the HUD.
-Provides seven visual treatments that cycle with KP-/ and KP-*.
+Provides seven visual treatments that cycle by hotkey.
 Does not appear in the main effect playlist.
 
-Keypad controls (active at all times regardless of which effect is running):
-    Ctrl+KP 0     Fullscreen camera
-    Ctrl+KP .     Hide camera
-    Ctrl+KP 1..9  PiP position (bottom-left .. top-right grid)
-    Ctrl+KP -     Shrink PiP
-    Ctrl+KP +     Grow PiP
-    Ctrl+KP /     Previous camera treatment
-    Ctrl+KP *     Next camera treatment
-    Ctrl+KP Enter Toggle auto-cycle camera treatments
-    PageUp        Previous camera device
-    PageDown      Next camera device
-    Ctrl+Alt+K    Webcam editor modal (core-dispatched)
+Hotkeys: see ``HELP_ENTRIES`` (the only place keys are documented).
 
 Camera treatments:
     raw       Clean camera feed, minimal processing
@@ -34,11 +23,11 @@ tendrils (see `_BORDER_FRAG`) -- configurable via `border_style` /
 `border_intensity` / `border_hue_speed` and always animating on its own
 (drip motion + a slow hue drift) so a long session doesn't look static.
 
-Auto-cycle (Ctrl+KP Enter) alternates normal (raw) and the next treatment
+Auto-cycle alternates normal (raw) and the next treatment
 rather than round-robining flatly through every treatment including raw:
 normal -> effect -> normal -> effect -> ... An effect airs for half of
 `cycle_interval`; the normal interlude between effects airs for the full
-(un-halved) `cycle_interval`. Manual treatment switching (Ctrl+KP /, *) is
+(un-halved) `cycle_interval`. Manual treatment switching is
 unaffected -- it still cycles flatly through every treatment.
 
 Selfie-segmentation background cutout (optional, per-camera, off by
@@ -71,7 +60,7 @@ Editor's Visuals tab, defaulting to `_SELFIE_SEG_GROW_PX_DEFAULT` /
 """
 from __future__ import annotations
 
-__version__ = '1.9.1'
+__version__ = '1.9.2'
 
 import colorsys
 import logging
@@ -1996,14 +1985,29 @@ class WebcamSystem:
     def _parse_camera_settings(self, value: dict[str, Any]) -> dict[str, Any]:
         """One camera's persisted settings, clamped; gaps take configured defaults."""
         return {
-            'brightness': max(0.2, min(2.0, float(value.get('brightness', self._default_brightness)))),
-            'contrast': max(0.2, min(2.0, float(value.get('contrast', self._default_contrast)))),
+            'brightness': max(0.2, min(2.0, self._saved_float(
+                value, 'brightness', self._default_brightness))),
+            'contrast': max(0.2, min(2.0, self._saved_float(
+                value, 'contrast', self._default_contrast))),
             'flip_horizontal': bool(value.get('flip_horizontal', self._default_flip_horizontal)),
             'flip_vertical': bool(value.get('flip_vertical', self._default_flip_vertical)),
             'selfie_seg': self._parse_selfie_seg_mode(value.get('selfie_seg', self._default_selfie_seg)),
             **({'name': ' '.join(value['name'].split())[:_CAMERA_NAME_MAX]}
                if isinstance(value.get('name'), str) and value['name'].strip() else {}),
         }
+
+    @staticmethod
+    def _saved_float(source: dict[str, Any], key: str, default: float) -> float:
+        """``source[key]`` as a float; a non-numeric saved value keeps ``default``.
+
+        A hand-edited or corrupt runtime state used to raise and fail the
+        whole drop-in load (audit 2026-11-27 P3-11).
+        """
+        try:
+            return float(source.get(key, default))
+        except (TypeError, ValueError):
+            log.warning('webcam-01: ignoring non-numeric saved %s', key)
+            return float(default)
 
     @staticmethod
     def _index_for_identity(identity: str, index_for: dict[str, int]) -> int | None:
@@ -2086,7 +2090,8 @@ class WebcamSystem:
         elif self._layout != 'fullscreen' and self._layout not in self._LAYOUTS:
             self._layout = 'bottom_right'
 
-        self._pip_scale = max(0.12, min(0.80, float(payload.get('pip_scale', self._pip_scale))))
+        self._pip_scale = max(0.12, min(0.80, self._saved_float(
+            payload, 'pip_scale', self._pip_scale)))
         treatment = str(payload.get('treatment', self.current_treatment)).lower()
         if treatment in _TREATMENT_NAMES:
             self._treatment_index = _TREATMENT_NAMES.index(treatment)
