@@ -87,7 +87,11 @@ def rig(monkeypatch: pytest.MonkeyPatch) -> _Rig:
     monkeypatch.setattr(wo, '_CameraWorker', _FakeWorker)
     monkeypatch.setattr(wo, '_scan_camera_identities', lambda: dict(r.ids))
     monkeypatch.setattr(wo, '_camera_model_name', lambda idx: r.models.get(idx, ''))
-    monkeypatch.setattr(wo.WebcamSystem, '_enumerate_cameras', staticmethod(lambda: list(r.detected)))
+    monkeypatch.setattr(wo.WebcamSystem, '_enumerate_cameras',
+                        staticmethod(lambda _assume=frozenset(): list(r.detected)))
+    # Discovery runs on its own thread since 1.9.1 (audit P2-9); run it
+    # inline here so these tests keep their step-by-step order.
+    monkeypatch.setattr(wo, '_run_in_background', lambda job, _name: job())
     return r
 
 

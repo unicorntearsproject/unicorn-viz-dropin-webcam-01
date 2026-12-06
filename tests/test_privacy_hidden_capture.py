@@ -165,6 +165,9 @@ class _SeqWorker:
             return None, self._seq
         return self._frame.copy(), self._seq
 
+    def set_image_params(self, *_a) -> None:   # flips/levels run on the worker (1.9.1)
+        pass
+
     def is_alive(self) -> bool:
         return True
 

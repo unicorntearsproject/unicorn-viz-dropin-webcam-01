@@ -71,7 +71,7 @@ Editor's Visuals tab, defaulting to `_SELFIE_SEG_GROW_PX_DEFAULT` /
 """
 from __future__ import annotations
 
-__version__ = '1.9.0'
+__version__ = '1.9.1'
 
 import colorsys
 import logging
@@ -79,7 +79,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import moderngl
 import numpy as np
@@ -534,6 +534,22 @@ def _feather_mask(mask: np.ndarray, grow_px: int, feather_px: int) -> np.ndarray
 # Camera capture thread
 # ---------------------------------------------------------------------------
 
+def _run_in_background(job: Callable[[], None], name: str) -> None:
+    """Run *job* on a daemon thread (tests replace this to run it inline)."""
+    threading.Thread(target=job, name=name, daemon=True).start()
+
+
+def _flip_code(horizontal: bool, vertical: bool) -> int | None:
+    """``cv2.flip`` code for the requested flips, or None for no flip."""
+    if horizontal and vertical:
+        return -1
+    if horizontal:
+        return 1
+    if vertical:
+        return 0
+    return None
+
+
 class _CameraWorker(threading.Thread):
     """Background camera capture thread."""
 
@@ -583,6 +599,70 @@ class _CameraWorker(threading.Thread):
         # attempts 60, so most render frames have nothing new to show.
         self._seq: int = 0
         self._active = False
+        # Picture orientation and brightness/contrast, set from the render
+        # thread (set_image_params) and applied here, so a new frame costs
+        # the render thread only its upload (audit 2026-11-27, P2-7: the
+        # flip and the float pass there cost 13.8 ms per 720p frame).
+        self._image_params: tuple[bool, bool, float, float] = (False, False, 1.0, 1.0)
+        self._lut_key: tuple[float, float] | None = None
+        self._lut: np.ndarray | None = None
+
+    def set_image_params(self, flip_horizontal: bool, flip_vertical: bool,
+                         brightness: float, contrast: float) -> None:
+        """Set the picture's flips and brightness/contrast (render thread).
+
+        Applied from the next captured frame on; one tuple assignment, so no
+        lock is needed.
+        """
+        self._image_params = (bool(flip_horizontal), bool(flip_vertical),
+                              float(brightness), float(contrast))
+
+    def _level_lut(self, brightness: float, contrast: float) -> np.ndarray:
+        """256-entry brightness/contrast table, cached per setting.
+
+        Computed with the exact float32 arithmetic the render thread used to
+        run per pixel, so the picture is byte-identical, at table cost.
+        """
+        key = (brightness, contrast)
+        if self._lut_key != key or self._lut is None:
+            v = np.arange(256, dtype=np.uint8).astype(np.float32) / 255.0
+            v = (v - 0.5) * contrast + 0.5
+            v *= brightness
+            self._lut = np.clip(v * 255.0, 0.0, 255.0).astype(np.uint8)
+            self._lut_key = key
+        return self._lut
+
+    def _process(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Turn one captured BGR frame into the RGB(A) picture to upload.
+
+        Same result as the old split pipeline (mirror here, segmentation,
+        then the configured flips and brightness/contrast on the render
+        thread), but every step runs on this thread.  The capture mirror
+        stays ahead of segmentation so the matte is computed on the same
+        picture as before; with segmentation off the mirror and the
+        configured horizontal flip fold into one flip, or none at all with
+        the default ``flip_horizontal = true`` (P3-15: that setting shows
+        the un-mirrored camera; left as is, it is what airs today).
+        """
+        flip_h, flip_v, brightness, contrast = self._image_params
+        frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        if self._selfie_seg_mode != 'off':
+            frame = cv2.flip(frame, 1)
+            frame = self._apply_selfie_seg(frame)
+            code = _flip_code(flip_h, flip_v)
+        else:
+            code = _flip_code(not flip_h, flip_v)
+        if code is not None:
+            frame = cv2.flip(frame, code)
+        if brightness != 1.0 or contrast != 1.0:
+            lut = self._level_lut(brightness, contrast)
+            if frame.shape[2] == 4:
+                # The 4th channel is a segmentation matte, not colour: unscaled.
+                frame = np.dstack((cv2.LUT(np.ascontiguousarray(frame[..., :3]), lut),
+                                   frame[..., 3]))
+            else:
+                frame = cv2.LUT(frame, lut)
+        return frame
 
     def _try_open(self, dev: int):
         if sys.platform != 'win32':
@@ -660,10 +740,7 @@ class _CameraWorker(threading.Thread):
                     break
                 ok, frame = cap.read()
                 if ok and frame is not None:
-                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    frame = cv2.flip(frame, 1)
-                    if self._selfie_seg_mode != 'off':
-                        frame = self._apply_selfie_seg(frame)
+                    frame = self._process(frame)
                     with self._lock:
                         self._latest = frame
                         self._seq += 1
@@ -790,13 +867,15 @@ class _CameraWorker(threading.Thread):
         """Return ``(frame, seq)`` only when ``seq`` has moved past *seen_seq*.
 
         Returns ``(None, seen_seq)`` when nothing new has arrived, so the
-        caller can skip the copy, the ``tobytes()`` and the GPU upload
-        entirely. One lock acquisition either way.
+        caller can skip the GPU upload entirely. One lock acquisition either
+        way. The frame is returned without a copy: every captured frame is a
+        new array that this thread never writes again after publishing it,
+        so the caller must treat it as read-only.
         """
         with self._lock:
             if self._latest is None or self._seq == seen_seq:
                 return None, self._seq
-            return self._latest.copy(), self._seq
+            return self._latest, self._seq
 
     @property
     def active(self) -> bool:
@@ -838,6 +917,14 @@ class WebcamSystem:
         '1': 'bottom_left', '2': 'bottom_center',  '3': 'bottom_right',
         '0': 'fullscreen',  '.': 'hide',
     }
+
+    # Background camera discovery (rediscover_cameras).  Plain values, not
+    # shared state: each instance assigns its own on first use.  The
+    # discovery thread writes the result and clears busy; the render thread
+    # takes the result (one reference assignment each way, no lock needed).
+    _discovery_busy: bool = False
+    _discovery_result: list[int] | None = None
+    _start_after_discovery: bool = False
 
     def __init__(self, ctx: moderngl.Context, width: int, height: int, cfg: dict) -> None:
         self._ctx = ctx
@@ -1049,8 +1136,17 @@ class WebcamSystem:
             logging.getLogger(__name__).debug('webcam-01: operator panel registration failed: %s', exc)
 
     def _midi_toggle(self) -> None:
-        """MIDI handler: toggle webcam overlay on/off."""
+        """MIDI handler: toggle webcam overlay on/off.
+
+        Off releases the camera (LED off), like a deliberate hide; it used to
+        stop drawing and leave the camera capturing (audit 2026-11-27, P2-8).
+        On starts capture again unless the PiP is hidden.
+        """
         self.enabled = not self.enabled
+        if self.enabled:
+            self._ensure_worker()
+        else:
+            self._stop_worker()
 
     def _midi_next_camera(self) -> None:
         """MIDI handler: advance to next camera device."""
@@ -1166,9 +1262,10 @@ class WebcamSystem:
             log.info('WebcamSystem: started hidden — camera stays off until shown')
             return
         self.rediscover_cameras()
-        self._restart_worker()
+        self._start_capture_when_ready()
         log.info('WebcamSystem: started (treatment=%s, layout=%s, cameras=%s)',
-                 self.current_treatment, self._layout, self._available_cameras)
+                 self.current_treatment, self._layout,
+                 'scanning' if self._discovery_busy else self._available_cameras)
 
     def resize(self, w: int, h: int) -> None:
         self._width = w
@@ -1230,7 +1327,18 @@ class WebcamSystem:
         if not self._available_cameras:
             self.rediscover_cameras()
         if self._worker is None or not self._worker.is_alive():
-            self._restart_worker()
+            self._start_capture_when_ready()
+
+    def _start_capture_when_ready(self) -> None:
+        """Start capture now, or as soon as a device scan reports.
+
+        With no camera list yet, the next scan result starts capture
+        (``_apply_discovery_result``); starting now finds nothing to open.
+        """
+        self._apply_discovery_result()
+        if not self._available_cameras:
+            self._start_after_discovery = True
+        self._restart_worker()
 
     def _active_or_default_device(self) -> int:
         if self._active_device is not None:
@@ -1462,8 +1570,16 @@ class WebcamSystem:
             self._auto_cycle_showing_effect = True
 
     @staticmethod
-    def _enumerate_cameras() -> list[int]:
-        """Probe available video capture devices and return their indices."""
+    def _enumerate_cameras(assume_present: frozenset[int] = frozenset()) -> list[int]:
+        """Probe available video capture devices and return their indices.
+
+        Opens each device, so it lights cameras and takes real time: it runs
+        on a discovery thread (``rediscover_cameras``), never the render
+        thread.  Indices in *assume_present* are listed without being opened
+        (on Linux, while their device node exists): the camera on air, which
+        refuses a second open, and cameras the operator disabled, which must
+        not light up just to stay in the list.
+        """
         if not _CV2:
             return []
         found: list[int] = []
@@ -1474,17 +1590,23 @@ class WebcamSystem:
                     idx = int(Path(p).name.replace('video', ''))
                 except ValueError:
                     continue
+                if idx in assume_present:
+                    found.append(idx)
+                    continue
                 cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
                 if cap.isOpened():
                     found.append(idx)
                 cap.release()
         else:
             for i in range(8):
+                if i in assume_present:
+                    found.append(i)
+                    continue
                 cap = cv2.VideoCapture(i)
                 if cap.isOpened():
                     found.append(i)
                 cap.release()
-        return found
+        return sorted(found)
 
     def _apply_camera_filter(self, detected: list[int]) -> list[int]:
         return [idx for idx in detected if idx not in self._disabled_cameras]
@@ -1522,18 +1644,59 @@ class WebcamSystem:
         ]
 
     def rediscover_cameras(self) -> list[int]:
-        """Re-probe camera devices and refresh enabled/selected state."""
+        """Start a re-probe of the camera devices; returns the current list.
+
+        The probe opens every video device, which froze the show for a
+        quarter second here and can take seconds on Windows (audit
+        2026-09-30 E5, 2026-11-27 P2-9), so it runs on a discovery thread
+        and its result is applied on the render thread by
+        ``_apply_discovery_result``.  While a scan is running another
+        request is ignored.
+        """
         self._refresh_camera_identities()
-        detected = self._enumerate_cameras()
-        # The probe opens each device, and a V4L2 camera we are streaming
-        # from refuses a second open -- so REDISC while live used to drop
-        # the camera on air from the list, desyncing NEXT/PREV (and which
-        # camera's settings they applied) for the rest of the session.
+        if not self._discovery_busy:
+            live = self._active_device
+            assume = {idx for idx in self._disabled_cameras if idx in self._detected_cameras}
+            if live is not None and self._worker is not None and self._worker.is_alive():
+                assume.add(int(live))
+            self._discovery_busy = True
+            _run_in_background(lambda: self._discovery_job(frozenset(assume)),
+                               'webcam-discovery')
+        self._apply_discovery_result()
+        return self._available_cameras
+
+    def _discovery_job(self, assume_present: frozenset[int]) -> None:
+        """Discovery thread: probe the devices and post the result."""
+        try:
+            detected: list[int] | None = self._enumerate_cameras(assume_present)
+        except Exception as exc:                    # noqa: BLE001 - must clear busy
+            log.warning('WebcamSystem: camera discovery failed: %s', exc)
+            detected = None
+        if detected is not None:
+            self._discovery_result = detected
+        self._discovery_busy = False
+
+    def _apply_discovery_result(self) -> None:
+        """Render thread: adopt a finished scan, and start capture if waiting."""
+        detected = self._discovery_result
+        if detected is None:
+            return
+        self._discovery_result = None
+        # A V4L2 camera we are streaming from refuses a second open -- so
+        # REDISC while live used to drop the camera on air from the list,
+        # desyncing NEXT/PREV (and which camera's settings they applied)
+        # for the rest of the session.  The scan no longer opens it; this
+        # still keeps it listed if its node was missing from the scan.
         live = self._active_device
         if (live is not None and live not in detected
                 and self._worker is not None and self._worker.is_alive()):
             detected = sorted([*detected, int(live)])
-        return self._rebuild_camera_list(detected)
+        self._rebuild_camera_list(detected)
+        if self._start_after_discovery:
+            self._start_after_discovery = False
+            if (not self._hidden and self.enabled
+                    and (self._worker is None or not self._worker.is_alive())):
+                self._restart_worker()
 
     def set_camera_enabled(self, camera_id: int, enabled: bool) -> bool:
         """Enable or disable a detected camera index; returns success."""
@@ -2069,6 +2232,8 @@ class WebcamSystem:
             return f'Camera: {label}' if label else 'Camera: only one device'
         if action == 'rediscover':
             devices = self.rediscover_cameras()
+            if self._discovery_busy:
+                return 'Webcam rediscover: scanning'
             return f'Webcam rediscover: {len(devices)} found'
         if action == 'brightness_down':
             return f'Webcam brightness {self.adjust_brightness(-0.05):.2f}'
@@ -2225,6 +2390,7 @@ class WebcamSystem:
         self._border_vao.render(moderngl.TRIANGLES)
 
     def render(self, dt: float, bass: float, treble: float) -> None:
+        self._apply_discovery_result()
         if self._switch_hide_active and time.monotonic() >= self._switch_hide_deadline:
             self._switch_hide_active = False
             self._hidden = False
@@ -2283,40 +2449,32 @@ class WebcamSystem:
         sequence has not advanced, and the flip/brightness/contrast work —
         which allocated a float32 copy of the entire frame — rides along
         only on frames that are actually new.
+
+        The flips and brightness/contrast now run on the capture thread
+        (``_CameraWorker._process``); this only hands the current settings
+        over and uploads the finished frame straight from its buffer, with
+        no copy and no ``tobytes()`` (audit 2026-11-27, P2-7).
         """
         if self._worker is None:
             return self._fallback_tex
+        self._worker.set_image_params(self._flip_horizontal, self._flip_vertical,
+                                      self._brightness, self._contrast)
         frame, seq = self._worker.latest_if_newer(self._cam_seq)
         if frame is None:
             # Nothing new: reuse the texture already on the GPU.
             return self._cam_tex if self._cam_tex is not None else self._fallback_tex
         self._cam_seq = seq
-        if self._flip_horizontal and self._flip_vertical:
-            frame = np.ascontiguousarray(frame[::-1, ::-1, :])
-        elif self._flip_horizontal:
-            frame = np.ascontiguousarray(frame[:, ::-1, :])
-        elif self._flip_vertical:
-            frame = np.ascontiguousarray(frame[::-1, :, :])
-        if self._brightness != 1.0 or self._contrast != 1.0:
-            # Brightness/contrast are colour adjustments; a transparent-mode
-            # frame's 4th channel is a segmentation matte, not colour, and
-            # must ride through unscaled.
-            rgb = frame[..., :3].astype(np.float32) / 255.0
-            rgb = (rgb - 0.5) * self._contrast + 0.5
-            rgb *= self._brightness
-            rgb = np.clip(rgb * 255.0, 0.0, 255.0).astype(np.uint8)
-            frame = np.dstack((rgb, frame[..., 3])) if frame.shape[2] == 4 else rgb
         h, w, channels = frame.shape
         if (self._cam_tex is None or self._cam_tex_size != (w, h)
                 or self._cam_tex_channels != channels):
             if self._cam_tex is not None:
                 self._cam_tex.release()
-            self._cam_tex = self._ctx.texture((w, h), channels, frame.tobytes())
+            self._cam_tex = self._ctx.texture((w, h), channels, frame)
             self._cam_tex.filter = moderngl.LINEAR, moderngl.LINEAR
             self._cam_tex_size = (w, h)
             self._cam_tex_channels = channels
         else:
-            self._cam_tex.write(frame.tobytes())
+            self._cam_tex.write(frame)
         return self._cam_tex
 
     def _rect_from_layout(self) -> tuple[float, float, float, float]:

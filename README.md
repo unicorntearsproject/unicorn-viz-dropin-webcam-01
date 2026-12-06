@@ -1,6 +1,6 @@
 # webcam-01 — Webcam Overlay
 
-**Version 1.9.0**
+**Version 1.9.1**
 
 A drop-in for [unicorn-viz](https://github.com/iDoMeteor/unicorn-viz).
 
@@ -250,6 +250,15 @@ enabled           = true           # false disables the whole overlay + camera w
 never opened (or even probed) until the overlay is shown for the first
 time; see the Description above.
 
+Camera discovery (at start, on first show, and from REDISC) probes the
+video devices on a background thread, never the render thread; capture
+starts once the scan reports. The camera on air and cameras disabled in
+the list are not opened by the probe; disabled ones stay listed while
+their device node exists. Turning the overlay off (MIDI "toggle webcam")
+releases the camera like a hide does. The flips and brightness/contrast
+are applied on the capture thread, so a new camera frame costs the render
+thread only its upload.
+
 ## Hotkeys
 
 Keypad, PageUp/PageDown, and `Ctrl+Alt+K` controls are active at all
@@ -271,6 +280,7 @@ help overlay. `Alt+[` / `Alt+]` also resize the PiP as an alias for
 
 ## Changelog
 
+- **1.9.1** — Camera work moved off the render thread. The flips and brightness/contrast now run on the capture thread (the default horizontal flip used to undo the capture mirror on the render thread, and any brightness or contrast other than 1.0 added a float pass): a new 720p frame cost the render thread 7-15 ms at defaults and 23-40 ms at brightness 1.2 here, now 2-6 ms in every setting (the upload); the picture is byte-identical. Camera discovery (start, first show, REDISC) probes the devices on a background thread instead of freezing the show, and no longer opens the camera on air or cameras disabled in the list. The MIDI "toggle webcam" action now releases the camera when it turns the overlay off (it kept capturing with the LED on) and restarts it when turned back on. REDISC reports "scanning" while the probe runs.
 - **1.9.0** — *Border thickness* row on the config editor (0-32 px, live); it names `webcam.border_thickness`, so a value set in config.toml moves into the menu.
 - **1.8.0** — **Camera pads with names.** With two or more enabled cameras the Control Room panel shows one pad per camera (none for a single camera); a pad switches straight to that camera, and double-clicking it renames it. Unnamed cameras show their model name (read from sysfs, never by opening the device), else their device path. Names are saved per camera identity like the other settings, and appear in the panel's Active row and in camera-switch messages. Picking a camera while the PiP is deliberately hidden now just selects it for the next show instead of opening it (camera privacy), and picking the camera already on air no longer blinks it. Needs core 1.0.0-beta.157.
 - **1.7.0** — **Each camera reliably keeps its own settings.** REDISC while a camera is live no longer drops it from the list (a V4L2 camera we stream from fails the probe's second open), which had desynced PREV/NEXT from the camera on air. The capture worker opens only the camera asked for, instead of falling through to /dev/videoN+2 — the next physical camera — and airing it under camera N's settings. A camera with no stored value for a setting gets the configured default, not the previous camera's live value. Settings save immediately from the Control Room panel and Config Editor (not only on clean shutdown), segmentation mode is now saved, a camera-switch blink is no longer saved as "hidden", and cameras are saved by udev identity (by-id serial, by-path fallback) so USB renumbering can't swap their settings; a replug mid-session carries settings to the new index on REDISC. See Per-camera memory.
