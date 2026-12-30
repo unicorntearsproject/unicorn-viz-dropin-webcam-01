@@ -2,7 +2,7 @@
 
 **Version 1.9.2**
 
-A drop-in for [unicorn-viz](https://github.com/iDoMeteor/unicorn-viz).
+A drop-in for [unicorn-viz](https://github.com/unicorntearsproject/unicorn-viz).
 
 ## Description
 
